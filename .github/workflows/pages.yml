@@ -4,43 +4,100 @@ on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
+# 公開用の権限は deploy ジョブだけに付ける
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
+# 公開は1つずつ、途中で止めない。
+# プルリクエストは別のグループにして、公開の順番待ちに割りこませない
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'pull_request' && format('pages-pr-{0}', github.event.number) || 'pages' }}
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-
+  build:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          enablement: true
+          python-version: "3.13"
 
       - name: Install Python dependencies
-        run: python3 -m pip install --upgrade pillow
+        run: python3 -m pip install -r requirements-dev.txt
+
+      - name: Test
+        run: python3 -m pytest
 
       - name: Build static site
         run: python3 scripts/build_site.py
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
       - name: Deploy to GitHub Pages
         uses: actions/deploy-pages@v4
+
+  notify:
+    needs: [build, deploy]
+    if: failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Notify Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BEFORE: ${{ github.event.before }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "DISCORD_WEBHOOK_URL が未登録なので、通知を飛ばします"
+            exit 0
+          fi
+
+          # pushされた範囲のファイル名。手動実行などで範囲がわからないときは、最後のコミットを見る
+          changed() { git -c core.quotepath=false diff --name-only "$1" "$GITHUB_SHA" 2>/dev/null; }
+          files=$( { [ -n "$BEFORE" ] && changed "$BEFORE"; } || changed "$GITHUB_SHA^1" || true)
+
+          # Discordの文字数の上限（2000）を超えないように、ファイル名の一覧を短くする
+          jq -n --arg files "${files:-（わかりませんでした）}" --arg url "$RUN_URL" '{
+            content: "❌ フライヤーの公開に失敗しました。前回公開した画像がそのまま残っています。\n\nコミットしたファイル:\n\($files[0:1000])\n\n実行ログ: \($url)",
+            allowed_mentions: {parse: []}
+          }' > payload.json
+
+          curl -sS --fail --retry 3 -H 'Content-Type: application/json' -d @payload.json "$DISCORD_WEBHOOK_URL"
